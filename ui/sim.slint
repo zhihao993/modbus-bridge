@@ -1,0 +1,547 @@
+// 「模拟器」页面：假装成一台 Modbus 设备，让别的软件来读写。
+
+import { Button, LineEdit, ComboBox, Switch, ListView, Palette } from "std-widgets.slint";
+import { Theme, Icon, Card, SettingRow, Divider, LogView, LogLine, Tab } from "common.slint";
+
+// 一张卡片：一个数据，可能占好几个地址
+export struct RegisterCard {
+    address: int,
+    title: string,
+    // 单独设过类型才有
+    format: string,
+    value: string,
+    raw: string,
+    change: string,
+    on: bool,
+    // 数值刚变过，只维持一次刷新的时间
+    changed: bool,
+}
+
+// 卡片按排交给 ListView，只画看得见的几排，地址再多也不卡
+export struct CardLine {
+    cards: [RegisterCard],
+}
+
+// 页面和 Rust 之间的全部往来都在这里（对应 src/sim_page.rs）
+export global Sim {
+    in property <bool> running;
+    in property <int> connections;
+    in property <int> requests;
+    in-out property <string> tcp-port;
+    in-out property <string> ws-port;
+
+    // 从机列表和正在看的那台；下面三项是它的参数
+    in property <[string]> devices;
+    in-out property <int> device;
+    in-out property <string> device-error;
+    in-out property <string> unit;
+    in-out property <string> start;
+    in-out property <string> count;
+
+    // 正在看哪块数据区、默认按什么类型显示（下拉框的序号）
+    in-out property <int> area;
+    in-out property <int> format;
+    in property <[string]> formats;
+    out property <bool> is-bits: area >= 2;
+    in property <[CardLine]> lines;
+    // 一排几格，窗口变宽时变多
+    in-out property <int> columns: 4;
+
+    // 弹出的修改面板：改的是哪个地址（-1 = 没打开），贴着哪张卡片
+    in-out property <int> selected: -1;
+    in property <string> edit-title;
+    in-out property <string> edit-error;
+    in-out property <length> card-x;
+    in-out property <length> card-top;
+    in-out property <length> card-bottom;
+    in-out property <string> edit-value;
+    in-out property <int> edit-change;
+    in-out property <int> edit-format;
+    in property <[string]> edit-formats;
+
+    in property <[LogLine]> log;
+    in-out property <bool> show-data;
+
+    callback toggle();
+    callback device-changed();
+    callback device-edited();
+    callback add-device();
+    callback remove-device();
+    callback view-changed();
+    callback select(int);
+    callback edit-format-changed();
+    callback write();
+    callback clear-log();
+    callback copy-log();
+    callback show-data-toggled();
+}
+
+component SmallLabel inherits Text {
+    color: Theme.text2;
+    font-size: 12px;
+    vertical-alignment: center;
+}
+
+component NumberBox inherits LineEdit {
+    width: 76px;
+    input-type: number;
+}
+
+component CardView inherits Rectangle {
+    in property <RegisterCard> card;
+    property <bool> selected: card.address == Sim.selected;
+    border-radius: 6px;
+    border-width: root.selected ? 2px : 1px;
+    border-color: root.selected || touch.has-hover ? Palette.accent-background
+        : card.on ? Theme.ok.with-alpha(0.4) : Theme.stroke;
+    background: card.on ? Theme.ok.with-alpha(0.12) : Theme.hover;
+    // 变动时马上变黄，再慢慢淡掉
+    Rectangle {
+        border-radius: root.border-radius;
+        border-width: 1px;
+        border-color: Theme.flash-border;
+        background: Theme.flash;
+        opacity: card.changed ? 1 : 0;
+        animate opacity { duration: card.changed ? 0ms : 1s; easing: ease-out; }
+    }
+
+    accessible-role: button;
+    accessible-label: "地址 " + card.title + "，" + card.value;
+    accessible-action-default => { touch.clicked(); }
+
+    touch := TouchArea {
+        clicked => {
+            Sim.card-x = root.absolute-position.x;
+            Sim.card-top = root.absolute-position.y;
+            Sim.card-bottom = root.absolute-position.y + root.height;
+            Sim.select(card.address);
+        }
+    }
+
+    VerticalLayout {
+        padding: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                horizontal-stretch: 1;
+                text: card.title;
+                font-size: 12px;
+                color: Theme.text2;
+                overflow: elide;
+            }
+
+            Text {
+                text: card.format;
+                font-size: 11px;
+                color: Palette.accent-background;
+            }
+        }
+
+        Text {
+            vertical-stretch: 1;
+            text: card.value;
+            font-size: Sim.is-bits ? 14px : card.value.character-count > 14 ? 12px : 17px;
+            font-weight: 600;
+            color: card.on ? Theme.ok : Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                horizontal-stretch: 1;
+                text: card.raw;
+                font-size: 11px;
+                color: Theme.text2;
+                overflow: elide;
+            }
+
+            Text {
+                text: card.change;
+                font-size: 11px;
+                color: Theme.text2;
+            }
+        }
+    }
+}
+
+// 点卡片弹出的修改面板。放在窗口最上层（见 app.slint），点外面或按 Esc 关闭
+export component EditPanel inherits Rectangle {
+    TouchArea {
+        clicked => { Sim.selected = -1; }
+        // 挡住滚轮，免得卡片滚走了面板还在原地
+        scroll-event(event) => { accept }
+    }
+
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                Sim.selected = -1;
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            width: 300px;
+            height: panel.preferred-height;
+            x: clamp(Sim.card-x, 8px, root.width - self.width - 8px);
+            // 优先放在卡片下面，放不下就放上面
+            y: Sim.card-bottom + 6px + self.height <= root.height - 8px ? Sim.card-bottom + 6px
+                : max(8px, Sim.card-top - self.height - 6px);
+            background: Theme.dark ? #2c2c2c : #fcfcfc;
+            border-color: Theme.stroke;
+            border-width: 1px;
+            border-radius: 8px;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #00000050;
+
+            // 吃掉面板空白处的点击，不然会被当成点了外面
+            TouchArea { }
+
+            panel := VerticalLayout {
+                padding: 16px;
+                padding-top: 12px;
+                spacing: 6px;
+                Text {
+                    text: Sim.edit-title;
+                    color: Theme.text;
+                    font-weight: 600;
+                }
+
+                if !Sim.is-bits: SmallLabel { text: "类型"; }
+
+                if !Sim.is-bits: ComboBox {
+                    model: Sim.edit-formats;
+                    current-index <=> Sim.edit-format;
+                    selected => { Sim.edit-format-changed(); }
+                }
+
+                SmallLabel { text: "变化方式"; }
+
+                ComboBox {
+                    model: Sim.is-bits ? ["固定不变", "每秒翻转", "随机翻转"]
+                        : ["固定不变", "每秒 +1", "小幅跳动"];
+                    current-index <=> Sim.edit-change;
+                }
+
+                if !Sim.is-bits: SmallLabel { text: "数值"; }
+
+                if !Sim.is-bits: LineEdit {
+                    text <=> Sim.edit-value;
+                    accepted => { Sim.write(); }
+                    edited => { Sim.edit-error = ""; }
+                    // 打开就能直接输入
+                    init => {
+                        self.focus();
+                        self.select-all();
+                    }
+                }
+
+                if Sim.edit-error != "": Text {
+                    text: Sim.edit-error;
+                    color: Theme.error;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                Rectangle { height: 4px; }
+
+                if !Sim.is-bits: Button {
+                    text: "写入";
+                    primary: true;
+                    clicked => { Sim.write(); }
+                }
+
+                if Sim.is-bits: HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        horizontal-stretch: 1;
+                        text: "写 ON";
+                        primary: true;
+                        clicked => {
+                            Sim.edit-value = "1";
+                            Sim.write();
+                        }
+                    }
+
+                    Button {
+                        horizontal-stretch: 1;
+                        text: "写 OFF";
+                        clicked => {
+                            Sim.edit-value = "0";
+                            Sim.write();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component SimPage inherits VerticalLayout {
+    property <int> tab: 0;
+    property <bool> confirm-remove;
+    // 卡片都一样宽，窗口越宽一排放得越多；线圈内容少，用窄一半的卡片
+    property <int> columns: max(1, floor((root.width - 18px) / (Sim.is-bits ? 82px : 165px)));
+    changed columns => { Sim.columns = root.columns; }
+    spacing: 12px;
+
+    public function follow-log() {
+        log.follow-end();
+    }
+
+    // ── 状态 ──
+    Card {
+        vertical-stretch: 0;
+        HorizontalLayout {
+            padding: 16px;
+            spacing: 16px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    border-radius: 20px;
+                    background: Sim.running ? Theme.ok : Theme.text2;
+                    Icon {
+                        color: Theme.dark ? black : white;
+                        text: Sim.running ? "\u{e73e}" : "\u{e7e8}";
+                    }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    font-size: 18px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    text: Sim.running ? "模拟设备运行中" : "未启动";
+                }
+
+                Text {
+                    color: Theme.text2;
+                    overflow: elide;
+                    text: Sim.running
+                        ? Sim.connections + " 个连接，已应答 " + Sim.requests + " 次请求"
+                        : "假装成一台 Modbus 设备，不接硬件也能测试";
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    min-width: 96px;
+                    primary: !Sim.running;
+                    text: Sim.running ? "停止模拟" : "启动模拟";
+                    clicked => { Sim.toggle(); }
+                }
+            }
+        }
+    }
+
+    // ── 参数 ──
+    Card {
+        vertical-stretch: 0;
+        VerticalLayout {
+            SettingRow {
+                icon: "\u{e839}";
+                title: "监听端口";
+                description: "两个口同时开，连哪个都一样";
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    SmallLabel { text: "TCP"; }
+
+                    NumberBox {
+                        enabled: !Sim.running;
+                        text <=> Sim.tcp-port;
+                    }
+
+                    SmallLabel { text: "WebSocket"; }
+
+                    NumberBox {
+                        enabled: !Sim.running;
+                        text <=> Sim.ws-port;
+                    }
+                }
+            }
+
+            Divider { }
+
+            SettingRow {
+                icon: "\u{e950}";
+                title: "从机";
+                description: Sim.devices.length == 1 ? "可以添加多台，一起模拟" : "共 " + Sim.devices.length + " 台，按从机地址各自应答";
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    ComboBox {
+                        width: 160px;
+                        model: Sim.devices;
+                        current-index <=> Sim.device;
+                        selected => {
+                            root.confirm-remove = false;
+                            Sim.device-changed();
+                        }
+                    }
+
+                    Button {
+                        text: "添加";
+                        clicked => {
+                            root.confirm-remove = false;
+                            Sim.add-device();
+                        }
+                    }
+
+                    // 寄存器会一起删掉，所以要点两次
+                    Button {
+                        text: root.confirm-remove ? "确定删除？" : "删除";
+                        enabled: Sim.devices.length > 1;
+                        clicked => {
+                            if (root.confirm-remove) {
+                                Sim.remove-device();
+                            }
+                            root.confirm-remove = !root.confirm-remove;
+                        }
+                    }
+
+                    Timer {
+                        running: root.confirm-remove;
+                        interval: 4s;
+                        triggered => { root.confirm-remove = false; }
+                    }
+                }
+            }
+
+            Divider { }
+
+            SettingRow {
+                icon: "\u{e713}";
+                title: "这台的参数";
+                description: Sim.device-error != "" ? Sim.device-error : "改了马上生效";
+                error: Sim.device-error != "";
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    SmallLabel { text: "从机地址"; }
+
+                    NumberBox {
+                        width: 60px;
+                        text <=> Sim.unit;
+                        edited => { Sim.device-edited(); }
+                    }
+
+                    SmallLabel { text: "起始"; }
+
+                    NumberBox {
+                        text <=> Sim.start;
+                        edited => { Sim.device-edited(); }
+                    }
+
+                    SmallLabel { text: "数量"; }
+
+                    NumberBox {
+                        width: 60px;
+                        text <=> Sim.count;
+                        edited => { Sim.device-edited(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 寄存器 / 通讯记录 ──
+    Card {
+        vertical-stretch: 1;
+        VerticalLayout {
+            HorizontalLayout {
+                padding: 8px;
+                padding-right: 12px;
+                spacing: 8px;
+                Tab {
+                    text: "寄存器";
+                    active: root.tab == 0;
+                    clicked => { root.tab = 0; }
+                }
+
+                Tab {
+                    text: "通讯记录";
+                    active: root.tab == 1;
+                    clicked => { root.tab = 1; }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                if root.tab == 0: ComboBox {
+                    horizontal-stretch: 0;
+                    model: ["保持寄存器", "输入寄存器", "线圈", "离散输入"];
+                    current-index <=> Sim.area;
+                    selected => { Sim.view-changed(); }
+                }
+
+                if root.tab == 0 && !Sim.is-bits: SmallLabel { text: "默认类型"; }
+
+                if root.tab == 0 && !Sim.is-bits: ComboBox {
+                    horizontal-stretch: 0;
+                    width: 200px;
+                    model: Sim.formats;
+                    current-index <=> Sim.format;
+                    selected => { Sim.view-changed(); }
+                }
+
+                if root.tab == 1: Switch {
+                    text: "显示收发数据";
+                    checked <=> Sim.show-data;
+                    toggled => { Sim.show-data-toggled(); }
+                }
+
+                if root.tab == 1: Button {
+                    text: "复制记录";
+                    clicked => { Sim.copy-log(); }
+                }
+
+                if root.tab == 1: Button {
+                    text: "清空";
+                    clicked => { Sim.clear-log(); }
+                }
+            }
+
+            Divider { }
+
+            Rectangle {
+                vertical-stretch: 1;
+                log := LogView {
+                    visible: root.tab == 1;
+                    lines: Sim.log;
+                }
+
+                cards := ListView {
+                    visible: root.tab == 0;
+                    property <length> gap: 8px;
+                    // 左右各留 12px
+                    property <length> unit: (self.visible-width - 24px + gap) / Sim.columns;
+                    for line in Sim.lines: Rectangle {
+                        height: Sim.is-bits ? 68px : 80px;
+                        for card[i] in line.cards: CardView {
+                            card: card;
+                            x: 12px + i * cards.unit;
+                            y: 8px;
+                            width: cards.unit - cards.gap;
+                            height: parent.height - 8px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,349 @@
+// 界面描述。Slint 会在编译时把它变成 Rust 代码（见 build.rs）。
+// 控件用自带的 fluent 风格，卡片和配色照 WinUI 3 的规范写，自动跟随系统深色/浅色。
+
+import { Button, LineEdit, Switch, AboutSlint } from "std-widgets.slint";
+import { Theme, Icon, Card, SettingRow, Divider, LogView, LogLine, LogLevel, Tab } from "common.slint";
+import { SimPage, EditPanel, Sim, RegisterCard, CardLine } from "sim.slint";
+
+export { Sim, RegisterCard, CardLine, LogLine, LogLevel }
+
+export enum Status { stopped, connecting, connected, retrying }
+
+export component AppWindow inherits Window {
+    // 系统支持云母时由 Rust 设为 true
+    in property <bool> mica;
+    out property <bool> dark: Theme.dark;
+    in property <Status> status: Status.stopped;
+    in property <int> clients;
+    in property <string> lan-url;
+    in property <[LogLine]> log;
+    in-out property <string> host;
+    in-out property <string> tcp-port;
+    in-out property <string> ws-port;
+    in-out property <bool> show-data;
+
+    callback toggle();
+    callback clear-log();
+    callback copy-log();
+    callback show-data-toggled();
+    callback theme-changed();
+    changed dark => { root.theme-changed(); }
+
+    // 给 Rust 调用的小工具
+    public function follow-log() {
+        bridge-log.follow-end();
+        sim-page.follow-log();
+    }
+    public function copy-text(text: string) {
+        clipboard.text = text;
+        clipboard.select-all();
+        clipboard.copy();
+        clipboard.text = "";
+    }
+
+    // 底部提示条的内容，空的就不显示
+    in-out property <string> message;
+
+    in property <string> version;
+
+    // 0 = 桥接，1 = 模拟器，2 = 关于
+    property <int> page: 0;
+    property <bool> running: status != Status.stopped;
+    property <string> local-url: "ws://127.0.0.1:" + ws-port;
+    property <color> status-color: status == Status.connected ? Theme.ok
+        : status == Status.retrying ? Theme.error
+        : status == Status.connecting ? Theme.warn : Theme.text2;
+
+    title: "Modbus 桥接";
+    icon: @image-url("../assets/icon.png");
+    background: root.mica ? transparent : Theme.window;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 14px;
+    preferred-width: 760px;
+    preferred-height: 760px;
+    min-width: 640px;
+    min-height: 600px;
+
+    clipboard := TextInput {
+        width: 0px;
+        height: 0px;
+        opacity: 0;
+    }
+
+    VerticalLayout {
+        padding: 24px;
+        padding-top: 4px;
+        spacing: 12px;
+
+        HorizontalLayout {
+            alignment: start;
+            spacing: 4px;
+            Tab {
+                text: "桥接";
+                active: root.page == 0;
+                clicked => { root.page = 0; }
+            }
+
+            Tab {
+                text: "模拟器";
+                active: root.page == 1;
+                clicked => { root.page = 1; }
+            }
+
+            Tab {
+                text: "关于";
+                active: root.page == 2;
+                clicked => { root.page = 2; }
+            }
+        }
+
+        // 两个页面叠在一起，只显示其中一个；切走时后台照常运行
+        Rectangle {
+            vertical-stretch: 1;
+            VerticalLayout {
+                visible: root.page == 0;
+                spacing: 12px;
+
+                // ── 状态 ──
+                Card {
+                    vertical-stretch: 0;
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 16px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 40px;
+                                height: 40px;
+                                border-radius: 20px;
+                                background: root.status-color;
+                                Icon {
+                                    color: Theme.dark ? black : white;
+                                    text: root.status == Status.connected ? "\u{e73e}"
+                                        : root.running ? "\u{e895}" : "\u{e7e8}";
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                font-size: 18px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                text: root.status == Status.connected ? "模块已连接"
+                                    : root.status == Status.retrying ? "模块断开，正在重连…"
+                                    : root.status == Status.connecting ? "正在连接模块…" : "未启动";
+                            }
+
+                            Text {
+                                color: Theme.text2;
+                                overflow: elide;
+                                text: root.running ? root.clients + " 个浏览器已接入"
+                                    : "填好模块地址，点「启动」";
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                min-width: 96px;
+                                primary: !root.running;
+                                text: root.running ? "停止" : "启动";
+                                clicked => { root.toggle(); }
+                            }
+                        }
+                    }
+                }
+
+                // ── 参数 ──
+                Card {
+                    vertical-stretch: 0;
+                    VerticalLayout {
+                        SettingRow {
+                            icon: "\u{e839}";
+                            title: "模块地址";
+                            description: "串口转 WiFi 模块的 IP 和 TCP 端口，不是设备的地址";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    width: 150px;
+                                    enabled: !root.running;
+                                    text <=> root.host;
+                                    accepted => { root.toggle(); }
+                                }
+
+                                LineEdit {
+                                    width: 80px;
+                                    enabled: !root.running;
+                                    input-type: number;
+                                    text <=> root.tcp-port;
+                                    accepted => { root.toggle(); }
+                                }
+                            }
+                        }
+
+                        Divider { }
+
+                        SettingRow {
+                            icon: "\u{e774}";
+                            title: "本机 WebSocket 端口";
+                            description: "网页通过这个端口连进来";
+                            LineEdit {
+                                width: 80px;
+                                enabled: !root.running;
+                                input-type: number;
+                                text <=> root.ws-port;
+                                accepted => { root.toggle(); }
+                            }
+                        }
+
+                        Divider { }
+
+                        SettingRow {
+                            icon: "\u{e71b}";
+                            title: root.local-url;
+                            description: root.lan-url == "" ? "网页里填这个地址"
+                                : "网页里填这个地址；同一网络的其他设备填 " + root.lan-url;
+                            Button {
+                                text: "复制";
+                                clicked => { root.copy-text(root.local-url); }
+                            }
+                        }
+                    }
+                }
+
+                // ── 日志 ──
+                Card {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 8px;
+                            Text {
+                                text: "日志";
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            Switch {
+                                text: "显示收发数据";
+                                checked <=> root.show-data;
+                                toggled => { root.show-data-toggled(); }
+                            }
+
+                            Button {
+                                text: "复制日志";
+                                clicked => { root.copy-log(); }
+                            }
+
+                            Button {
+                                text: "清空";
+                                clicked => { root.clear-log(); }
+                            }
+                        }
+
+                        Divider { }
+
+        bridge-log := LogView {
+                            lines: root.log;
+                        }
+                    }
+                }
+            }
+
+            sim-page := SimPage {
+                visible: root.page == 1;
+            }
+
+            VerticalLayout {
+                visible: root.page == 2;
+                alignment: start;
+                Card {
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 8px;
+                        Text {
+                            text: "Modbus 桥接  " + root.version;
+                            font-size: 18px;
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+
+                        Text {
+                            text: "WebSocket / TCP 桥接，加 Modbus 从机模拟器。以 MIT 许可证开源。";
+                            color: Theme.text2;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "本软件按原样提供，不作任何担保。写入寄存器会直接控制真实设备，操作前请确认安全，风险由使用者承担。";
+                            color: Theme.text2;
+                            wrap: word-wrap;
+                        }
+
+                        // Slint 免费许可证要求保留这个标识，不要删
+                        HorizontalLayout {
+                            alignment: start;
+                            AboutSlint { }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.page == 1 && Sim.selected >= 0: EditPanel {
+        width: 100%;
+        height: 100%;
+    }
+
+    // ── 提示条：几秒后自动消失，点一下马上消失 ──
+    if root.message != "": Rectangle {
+        width: min(parent.width - 48px, tip.preferred-width);
+        height: 44px;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 36px;
+        background: Theme.dark ? #442726 : #fde7e9;
+        border-color: Theme.stroke;
+        border-width: 1px;
+        border-radius: 8px;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #00000040;
+        accessible-role: text;
+        accessible-label: root.message;
+        tip := HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 12px;
+            Icon {
+                text: "\u{e783}";
+                color: Theme.error;
+            }
+
+            Text {
+                text: root.message;
+                color: Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        TouchArea {
+            clicked => { root.message = ""; }
+        }
+
+        Timer {
+            interval: 5s;
+            triggered => { root.message = ""; }
+        }
+    }
+}
