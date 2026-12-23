@@ -1,7 +1,7 @@
 // 「模拟器」页面：假装成一台 Modbus 设备，让别的软件来读写。
 
 import { Button, LineEdit, ComboBox, Switch, ListView, Palette } from "std-widgets.slint";
-import { Theme, Icon, Card, SettingRow, Divider, LogView, LogLine, Tab } from "common.slint";
+import { Theme, Icon, Card, SettingRow, Divider, LogView, LogLine, Tab, PageView } from "common.slint";
 
 // 一张卡片：一个数据，可能占好几个地址
 export struct RegisterCard {
@@ -51,6 +51,8 @@ export global Sim {
     in-out property <int> selected: -1;
     in property <string> edit-title;
     in-out property <string> edit-error;
+    // 每打开一次就加 1，让光标落到数值框里
+    in-out property <int> open-count;
     in-out property <length> card-x;
     in-out property <length> card-top;
     in-out property <length> card-bottom;
@@ -170,13 +172,23 @@ component CardView inherits Rectangle {
 
 // 点卡片弹出的修改面板。放在窗口最上层（见 app.slint），点外面或按 Esc 关闭
 export component EditPanel inherits Rectangle {
-    TouchArea {
-        clicked => { Sim.selected = -1; }
+    // 0 = 看不见，1 = 完全显示；中间值是正在淡入淡出
+    in property <float> shown: 1;
+    // 点了面板外面，参数是在窗口里的位置
+    callback clicked-outside(length, length);
+
+    outside := TouchArea {
+        // 正在淡出时不再挡住下面的东西
+        enabled: Sim.selected >= 0;
+        clicked => { root.clicked-outside(self.mouse-x, self.mouse-y); }
         // 挡住滚轮，免得卡片滚走了面板还在原地
         scroll-event(event) => { accept }
     }
 
     FocusScope {
+        // 不然第一次点外面只会让它获得焦点，要点两次才能关掉面板
+        focus-on-click: false;
+        init => { self.focus(); }
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 Sim.selected = -1;
@@ -186,12 +198,17 @@ export component EditPanel inherits Rectangle {
         }
 
         Rectangle {
+            // 优先放在卡片下面，放不下就放上面
+            property <bool> below: Sim.card-bottom + 6px + self.height <= root.height - 8px;
+            property <length> top: self.below ? Sim.card-bottom + 6px
+                : max(8px, Sim.card-top - self.height - 6px);
             width: 300px;
             height: panel.preferred-height;
             x: clamp(Sim.card-x, 8px, root.width - self.width - 8px);
-            // 优先放在卡片下面，放不下就放上面
-            y: Sim.card-bottom + 6px + self.height <= root.height - 8px ? Sim.card-bottom + 6px
-                : max(8px, Sim.card-top - self.height - 6px);
+            // 从卡片那一侧滑出来；换到另一张卡片时平移过去
+            y: self.top + (1 - root.shown) * (self.below ? -10px : 10px);
+            animate x, top { duration: 160ms; easing: ease-out; }
+            opacity: root.shown;
             background: Theme.dark ? #2c2c2c : #fcfcfc;
             border-color: Theme.stroke;
             border-width: 1px;
@@ -237,6 +254,11 @@ export component EditPanel inherits Rectangle {
                     edited => { Sim.edit-error = ""; }
                     // 打开就能直接输入
                     init => {
+                        self.focus();
+                        self.select-all();
+                    }
+                    property <int> open-count: Sim.open-count;
+                    changed open-count => {
                         self.focus();
                         self.select-all();
                     }
@@ -295,6 +317,29 @@ export component SimPage inherits VerticalLayout {
         log.follow-end();
     }
 
+    // 面板开着时点了别处：点中另一张卡片就直接换过去，否则关掉面板
+    public function click-behind-panel(x: length, y: length) {
+        root.hit-x = x - cards.absolute-position.x - 12px;
+        root.hit-y = y - cards.absolute-position.y;
+        root.hit-line = floor((root.hit-y - cards.content-y) / cards.line-height);
+        root.hit-column = floor(root.hit-x / cards.unit);
+        if (root.hit-y >= 0 && root.hit-y < cards.height && root.hit-x >= 0
+            && root.hit-line < Sim.lines.length && root.hit-column < Sim.lines[root.hit-line].cards.length
+            && Sim.lines[root.hit-line].cards[root.hit-column].address != Sim.selected) {
+            Sim.card-x = cards.absolute-position.x + 12px + root.hit-column * cards.unit;
+            Sim.card-top = cards.absolute-position.y + cards.content-y + root.hit-line * cards.line-height + 8px;
+            Sim.card-bottom = Sim.card-top + cards.line-height - 8px;
+            Sim.select(Sim.lines[root.hit-line].cards[root.hit-column].address);
+        } else {
+            Sim.selected = -1;
+        }
+    }
+
+    property <length> hit-x;
+    property <length> hit-y;
+    property <int> hit-line;
+    property <int> hit-column;
+
     // ── 状态 ──
     Card {
         vertical-stretch: 0;
@@ -308,6 +353,7 @@ export component SimPage inherits VerticalLayout {
                     height: 40px;
                     border-radius: 20px;
                     background: Sim.running ? Theme.ok : Theme.text2;
+                    animate background { duration: 250ms; }
                     Icon {
                         color: Theme.dark ? black : white;
                         text: Sim.running ? "\u{e73e}" : "\u{e7e8}";
@@ -520,24 +566,29 @@ export component SimPage inherits VerticalLayout {
 
             Rectangle {
                 vertical-stretch: 1;
-                log := LogView {
-                    visible: root.tab == 1;
-                    lines: Sim.log;
+                PageView {
+                    active: root.tab == 1;
+                    log := LogView {
+                        lines: Sim.log;
+                    }
                 }
 
-                cards := ListView {
-                    visible: root.tab == 0;
-                    property <length> gap: 8px;
-                    // 左右各留 12px
-                    property <length> unit: (self.visible-width - 24px + gap) / Sim.columns;
-                    for line in Sim.lines: Rectangle {
-                        height: Sim.is-bits ? 68px : 80px;
-                        for card[i] in line.cards: CardView {
-                            card: card;
-                            x: 12px + i * cards.unit;
-                            y: 8px;
-                            width: cards.unit - cards.gap;
-                            height: parent.height - 8px;
+                PageView {
+                    active: root.tab == 0;
+                    cards := ListView {
+                        property <length> gap: 8px;
+                        property <length> line-height: Sim.is-bits ? 68px : 80px;
+                        // 左右各留 12px
+                        property <length> unit: (self.visible-width - 24px + gap) / Sim.columns;
+                        for line in Sim.lines: Rectangle {
+                            height: cards.line-height;
+                            for card[i] in line.cards: CardView {
+                                card: card;
+                                x: 12px + i * cards.unit;
+                                y: 8px;
+                                width: cards.unit - cards.gap;
+                                height: parent.height - 8px;
+                            }
                         }
                     }
                 }

@@ -96,6 +96,7 @@ export component Tab inherits Rectangle {
     height: 36px;
     border-radius: 4px;
     background: touch.has-hover ? Theme.hover : transparent;
+    animate background { duration: 120ms; }
     accessible-role: tab;
     accessible-label: root.text;
     accessible-item-selected: root.active;
@@ -103,17 +104,28 @@ export component Tab inherits Rectangle {
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
-        Text {
-            text: root.text;
-            color: root.active ? Theme.text : Theme.text2;
-            font-weight: root.active ? 600 : 400;
-            vertical-alignment: center;
+        Rectangle {
+            // 按粗体的宽度占位，切换时旁边的页签不会左右挪动
+            width: bold.preferred-width;
+            bold := Text {
+                visible: false;
+                text: root.text;
+                font-weight: 600;
+            }
+
+            Text {
+                text: root.text;
+                color: root.active ? Theme.text : Theme.text2;
+                font-weight: root.active ? 600 : 400;
+                vertical-alignment: center;
+                animate color { duration: 150ms; }
+            }
         }
     }
 
     Rectangle {
-        visible: root.active;
-        width: 16px;
+        width: root.active ? 16px : 0px;
+        animate width { duration: 200ms; easing: ease-out; }
         height: 3px;
         y: parent.height - self.height;
         border-radius: 1.5px;
@@ -121,6 +133,17 @@ export component Tab inherits Rectangle {
     }
 
     touch := TouchArea { }
+}
+
+// 切换显示的页面：出现时淡入并上移一点，离开时马上消失（不和新页面叠在一起）
+export component PageView inherits Rectangle {
+    in property <bool> active;
+    property <float> shown: root.active ? 1 : 0;
+    animate shown { duration: root.active ? 220ms : 0ms; easing: ease-out; }
+    visible: root.active;
+    opacity: root.shown;
+    y: (1 - root.shown) * 12px;
+    @children
 }
 
 // 日志列表：自动跟随最新一行；用户往上翻就停，翻回底部又继续

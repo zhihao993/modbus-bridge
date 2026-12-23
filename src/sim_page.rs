@@ -344,9 +344,9 @@ impl SimPage {
     fn select(&self, address: i32) {
         let ui = self.ui.unwrap();
         let sim = Sim::get(&ui);
-        sim.set_selected(-1); // 先关掉，保证重新打开时光标落在数值框里
         self.fill_panel(address as u16);
         sim.set_selected(address);
+        sim.set_open_count(sim.get_open_count().wrapping_add(1));
     }
 
     fn fill_panel(&self, address: u16) {
