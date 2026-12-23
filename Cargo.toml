@@ -1,6 +1,6 @@
 [package]
 name = "modbus-bridge"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Modbus WebSocket/TCP 桥接和从机模拟器（Windows）"
 license = "MIT"
